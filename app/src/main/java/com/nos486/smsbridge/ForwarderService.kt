@@ -15,7 +15,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
-import android.text.format.DateUtils
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -35,8 +34,11 @@ class ForwarderService : Service() {
     private val tick = object : Runnable {
         override fun run() {
             try {
-                if (InboxScanner.scan(this@ForwarderService) > 0) Scheduler.flushNow(this@ForwarderService)
-                updateNotification(this@ForwarderService)
+                val ctx = this@ForwarderService
+                InboxScanner.scan(ctx)
+                // Retries after a failure are paced by the Outbox backoff (15s … 5min).
+                if (Outbox.currentBackoffMs == 0L && SmsDatabase.get(ctx).hasPending()) Outbox.kick(ctx)
+                updateNotification(ctx)
             } catch (t: Throwable) {
                 Log.w(TAG, "tick failed", t)
             }
@@ -77,14 +79,12 @@ class ForwarderService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+                // This fires often on mobile data (signal changes), so throttle before touching the DB.
                 val now = System.currentTimeMillis()
-                // Internet is back: skip whatever backoff delay WorkManager is sitting on.
-                if (now - lastReconnectFlush > 10_000 &&
-                    SmsDatabase.get(this@ForwarderService).count(SmsDatabase.STATUS_PENDING) > 0
-                ) {
-                    lastReconnectFlush = now
-                    Scheduler.flushImmediately(this@ForwarderService)
-                }
+                if (now - lastReconnectFlush < 10_000) return
+                lastReconnectFlush = now
+                // Internet is back: skip whatever backoff delay is pending.
+                if (SmsDatabase.get(this@ForwarderService).hasPending()) Outbox.kick(this@ForwarderService, force = true)
             }
         }
         try {
@@ -121,6 +121,9 @@ class ForwarderService : Service() {
         private const val TICK_MS = 60_000L
 
         @Volatile private var running = false
+        @Volatile private var lastNotified = 0L
+
+        val isRunning: Boolean get() = running
 
         fun start(context: Context) {
             if (!Prefs(context).enabled) return
@@ -137,8 +140,12 @@ class ForwarderService : Service() {
             context.stopService(Intent(context, ForwarderService::class.java))
         }
 
+        /** Called after every send batch; rate-limited so a busy queue doesn't spam NotificationManager. */
         fun refresh(context: Context) {
-            if (running) updateNotification(context)
+            if (!running) return
+            val now = System.currentTimeMillis()
+            if (now - lastNotified < 3_000) return
+            updateNotification(context)
         }
 
         fun createChannel(context: Context) {
@@ -151,6 +158,7 @@ class ForwarderService : Service() {
         }
 
         private fun updateNotification(context: Context) {
+            lastNotified = System.currentTimeMillis()
             runCatching {
                 context.getSystemService(NotificationManager::class.java)
                     ?.notify(NOTIFICATION_ID, buildNotification(context))
@@ -161,12 +169,11 @@ class ForwarderService : Service() {
             val prefs = Prefs(context)
             val pending = runCatching { SmsDatabase.get(context).count(SmsDatabase.STATUS_PENDING) }.getOrDefault(0)
             val text = when {
-                !prefs.isConfigured -> "Server URL not set — tap to configure"
-                pending > 0 -> "$pending waiting to send" +
+                !prefs.isConfigured -> "آدرس سرور تنظیم نشده — برای تنظیم بزنید"
+                pending > 0 -> "${Fmt.num(pending)} در صف ارسال" +
                     (prefs.lastError.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
-                prefs.lastSuccessAt > 0 -> "All delivered · last " +
-                    DateUtils.getRelativeTimeSpanString(prefs.lastSuccessAt)
-                else -> "Listening for SMS"
+                prefs.lastSuccessAt > 0 -> "همه ارسال شد · آخرین ارسال " + Fmt.relative(prefs.lastSuccessAt)
+                else -> "در انتظار پیامک"
             }
             val open = PendingIntent.getActivity(
                 context, 0, Intent(context, MainActivity::class.java),
@@ -174,7 +181,7 @@ class ForwarderService : Service() {
             )
             return NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_stat)
-                .setContentTitle("SMS Bridge active")
+                .setContentTitle("SMS Bridge فعال است")
                 .setContentText(text)
                 .setStyle(NotificationCompat.BigTextStyle().bigText(text))
                 .setOngoing(true)
