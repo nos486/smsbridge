@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -23,3 +25,19 @@ jobs:
           path: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
+
+      # Every build of the default branch (or a manual run) is published as a public GitHub Release
+      # with the debug APK attached, so anyone can download the latest version from the Releases page.
+      - name: Publish release
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref_name == github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION_NAME=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          TAG="v${VERSION_NAME}.${GITHUB_RUN_NUMBER}"
+          APK="smsbridge-${TAG}-debug.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "$APK"
+          NOTES="Build ${GITHUB_RUN_NUMBER} from ${GITHUB_SHA::7}: $(git log -1 --pretty=%s)
+
+          Download **${APK}** below and install it on the phone. Updates install over the previous version (same signing key), so the queue and settings are kept."
+          gh release create "$TAG" "$APK" --title "SMS Bridge ${TAG}" --notes "$NOTES" --target "$GITHUB_SHA" --latest

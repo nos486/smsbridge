@@ -1,72 +1,52 @@
 package com.nos486.smsbridge
 
 import android.content.Context
-import android.util.Log
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
-/** Drains the outbox. Stops at the first transient failure and lets WorkManager back off. */
+/** Fallback sender used when the in-process sender failed or the process may have been killed. */
 class SendWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
 
-    override suspend fun doWork(): Result {
-        val prefs = Prefs(applicationContext)
-        val db = SmsDatabase.get(applicationContext)
-        if (!prefs.enabled) return Result.success()
-        if (!prefs.isConfigured) {
-            prefs.lastError = "Server URL is not configured"
-            return Result.success() // Re-triggered when the user saves settings.
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
+        when (Outbox.drain(applicationContext) { isStopped }) {
+            // BUSY: the in-process sender is already on it and schedules us again if it fails.
+            Outbox.Result.DONE, Outbox.Result.BUSY -> Result.success()
+            Outbox.Result.RETRY, Outbox.Result.STOPPED -> Result.retry()
         }
-
-        var processed = 0
-        while (!isStopped && processed < MAX_PER_RUN) {
-            val batch = db.nextPending(20)
-            if (batch.isEmpty()) break
-            for (sms in batch) {
-                if (isStopped) return Result.retry()
-                when (val r = ApiClient.send(prefs, sms)) {
-                    SendResult.Ok -> {
-                        db.markSent(sms.id)
-                        prefs.lastSuccessAt = System.currentTimeMillis()
-                        prefs.lastError = ""
-                    }
-                    is SendResult.Reject -> {
-                        Log.w(TAG, "Server rejected ${sms.id}: ${r.reason}")
-                        db.markFailed(sms.id, r.reason)
-                        prefs.lastError = r.reason
-                    }
-                    is SendResult.Retry -> {
-                        Log.w(TAG, "Will retry ${sms.id}: ${r.reason}")
-                        db.markAttempt(sms.id, r.reason)
-                        prefs.lastError = r.reason
-                        ForwarderService.refresh(applicationContext)
-                        return Result.retry()
-                    }
-                }
-                processed++
-            }
-        }
-        db.purgeSent(RETENTION_MS)
-        ForwarderService.refresh(applicationContext)
-        // More left (hit MAX_PER_RUN)? Schedule another pass instead of hogging this one.
-        if (db.count(SmsDatabase.STATUS_PENDING) > 0) Scheduler.flushNow(applicationContext)
-        return Result.success()
-    }
-
-    companion object {
-        private const val TAG = "SendWorker"
-        private const val MAX_PER_RUN = 200
-        private const val RETENTION_MS = 30L * 24 * 60 * 60 * 1000
     }
 }
 
-/** Periodic safety net: recover missed SMS, make sure the service is alive, kick the sender. */
+/** Periodic safety net: recover missed SMS, keep the service alive, retry, and trim the database. */
 class MaintenanceWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
-    override suspend fun doWork(): Result {
+
+    override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val ctx = applicationContext
-        if (!Prefs(ctx).enabled) return Result.success()
+        val prefs = Prefs(ctx)
+        if (!prefs.enabled) return@withContext Result.success()
         InboxScanner.scan(ctx)
         ForwarderService.start(ctx)
-        Scheduler.flushNow(ctx)
-        return Result.success()
+
+        val now = System.currentTimeMillis()
+        if (now - prefs.lastPurgeAt > PURGE_INTERVAL_MS) {
+            runCatching { SmsDatabase.get(ctx).purge(SENT_RETENTION_MS, FAILED_RETENTION_MS) }
+            prefs.lastPurgeAt = now
+        }
+
+        // Caps the wait between retries at 15 minutes even when WorkManager's own backoff has grown to hours.
+        if (SmsDatabase.get(ctx).hasPending()) {
+            Outbox.resetBackoff()
+            if (Outbox.drain(ctx) { isStopped } == Outbox.Result.RETRY) Scheduler.ensureFlush(ctx, Outbox.currentBackoffMs)
+        }
+        Result.success()
+    }
+
+    companion object {
+        private const val DAY_MS = 24L * 60 * 60 * 1000
+        private const val PURGE_INTERVAL_MS = 60L * 60 * 1000
+        /** Delivered messages are kept 3 days (≈150k rows at 50k SMS/day) — enough for dedup and the history list. */
+        const val SENT_RETENTION_MS = 3 * DAY_MS
+        const val FAILED_RETENTION_MS = 30 * DAY_MS
     }
 }

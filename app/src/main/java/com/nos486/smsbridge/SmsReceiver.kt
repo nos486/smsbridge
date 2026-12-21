@@ -17,7 +17,9 @@ class SmsReceiver : BroadcastReceiver() {
         executor.execute {
             try {
                 store(app, intent, receivedAt)
-                Scheduler.flushNow(app)
+                Outbox.kick(app)
+                // Without the service the process may die before the send finishes: leave a durable job too.
+                if (!ForwarderService.isRunning) Scheduler.ensureFlush(app)
                 ForwarderService.start(app)
             } catch (t: Throwable) {
                 Log.e(TAG, "Failed to store SMS", t)
@@ -41,7 +43,8 @@ class SmsReceiver : BroadcastReceiver() {
                 val id = InboxScanner.stableId(sender, msgs.first().timestampMillis, body)
                 if (db.exists(id)) return@forEach
                 db.insert(id, sender, body, receivedAt, slot)
-                Log.i(TAG, "Stored SMS from $sender (${body.length} chars, slot=$slot)")
+                // No per-message logging in release builds: at tens of thousands of SMS a day it is pure noise (and PII).
+                if (BuildConfig.DEBUG) Log.d(TAG, "Stored SMS (${body.length} chars, slot=$slot)")
             }
     }
 

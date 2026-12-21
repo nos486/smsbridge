@@ -20,25 +20,17 @@ object Scheduler {
         .build()
 
     /**
-     * Send pending messages as soon as there is a network. WorkManager persists this across
-     * reboots and process death, and waits for connectivity on its own.
+     * Fallback sender: make sure a [SendWorker] will run once there is a network (after [delayMs]).
+     * WorkManager persists this across reboots and process death. KEEP means repeated calls while one
+     * is already queued are free, so this never piles up jobs no matter how many SMS arrive.
      */
-    fun flushNow(context: Context) {
+    fun ensureFlush(context: Context, delayMs: Long = 0) {
         val req = OneTimeWorkRequestBuilder<SendWorker>()
             .setConstraints(networkConstraint)
+            .setInitialDelay(delayMs, TimeUnit.MILLISECONDS)
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
             .build()
-        // APPEND_OR_REPLACE: a run already in progress finishes, then another run picks up new rows.
-        WorkManager.getInstance(context).enqueueUniqueWork(FLUSH, ExistingWorkPolicy.APPEND_OR_REPLACE, req)
-    }
-
-    /** Like [flushNow] but discards any pending backoff delay (used on reconnect / manual retry). */
-    fun flushImmediately(context: Context) {
-        val req = OneTimeWorkRequestBuilder<SendWorker>()
-            .setConstraints(networkConstraint)
-            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
-            .build()
-        WorkManager.getInstance(context).enqueueUniqueWork(FLUSH, ExistingWorkPolicy.REPLACE, req)
+        WorkManager.getInstance(context).enqueueUniqueWork(FLUSH, ExistingWorkPolicy.KEEP, req)
     }
 
     fun ensurePeriodic(context: Context) {

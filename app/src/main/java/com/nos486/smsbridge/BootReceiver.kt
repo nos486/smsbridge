@@ -10,6 +10,6 @@ class BootReceiver : BroadcastReceiver() {
         if (!Prefs(app).enabled) return
         ForwarderService.start(app)
         Scheduler.ensurePeriodic(app)
-        Scheduler.flushNow(app)
+        Scheduler.ensureFlush(app)
     }
 }

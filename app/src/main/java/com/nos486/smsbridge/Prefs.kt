@@ -35,13 +35,28 @@ class Prefs(context: Context) {
         get() = sp.getLong(KEY_LAST_SCAN, 0L)
         set(v) = sp.edit().putLong(KEY_LAST_SCAN, v).apply()
 
+    /** Last row `_id` of the system inbox already looked at by [InboxScanner] (-1 = not initialised yet). */
+    var lastInboxId: Long
+        get() = sp.getLong(KEY_LAST_INBOX_ID, -1L)
+        set(v) = sp.edit().putLong(KEY_LAST_INBOX_ID, v).apply()
+
+    var lastPurgeAt: Long
+        get() = sp.getLong(KEY_LAST_PURGE, 0L)
+        set(v) = sp.edit().putLong(KEY_LAST_PURGE, v).apply()
+
+    // These two change constantly under load. SharedPreferences rewrites the whole XML file on every
+    // edit, so success time is written at most every few seconds and unchanged values are skipped.
     var lastSuccessAt: Long
         get() = sp.getLong(KEY_LAST_OK, 0L)
-        set(v) = sp.edit().putLong(KEY_LAST_OK, v).apply()
+        set(v) {
+            if (v - sp.getLong(KEY_LAST_OK, 0L) >= 5_000) sp.edit().putLong(KEY_LAST_OK, v).apply()
+        }
 
     var lastError: String
         get() = sp.getString(KEY_LAST_ERR, "") ?: ""
-        set(v) = sp.edit().putString(KEY_LAST_ERR, v).apply()
+        set(v) {
+            if (v != lastError) sp.edit().putString(KEY_LAST_ERR, v).apply()
+        }
 
     /** Stable per-install id; ANDROID_ID survives reinstalls (same signing key), fallback to a UUID. */
     @get:SuppressLint("HardwareIds")
@@ -69,6 +84,8 @@ class Prefs(context: Context) {
         private const val KEY_LAST_OK = "last_success"
         private const val KEY_LAST_ERR = "last_error"
         private const val KEY_DEVICE_ID = "device_id"
+        private const val KEY_LAST_INBOX_ID = "last_inbox_id"
+        private const val KEY_LAST_PURGE = "last_purge"
 
         fun defaultDeviceName(): String {
             val manufacturer = Build.MANUFACTURER.replaceFirstChar { it.uppercase() }

@@ -27,6 +27,7 @@ sealed class SendResult {
 
 object ApiClient {
     private val JSON = "application/json; charset=utf-8".toMediaType()
+    private val WHITESPACE = Regex("\\s+")
 
     private val secureClient: OkHttpClient by lazy { baseBuilder().build() }
 
@@ -44,7 +45,10 @@ object ApiClient {
             .build()
     }
 
+    private val pool = okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES)
+
     private fun baseBuilder() = OkHttpClient.Builder()
+        .connectionPool(pool)
         .connectTimeout(20, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
@@ -90,13 +94,13 @@ object ApiClient {
         return try {
             client.newCall(request).execute().use { resp ->
                 val code = resp.code
+                // Duplicate idempotency key (409) => the server already has this message.
+                // Success bodies are never read: OkHttp drains/reuses the connection on close.
+                if (resp.isSuccessful || code == 409) return@use SendResult.Ok
                 val snippet = runCatching { resp.peekBody(300).string() }.getOrDefault("")
-                when {
-                    resp.isSuccessful -> SendResult.Ok
-                    // Duplicate idempotency key => the server already has this message.
-                    code == 409 -> SendResult.Ok
-                    code == 400 || code == 413 || code == 415 || code == 422 ->
-                        SendResult.Reject("HTTP $code $snippet".trim())
+                    .replace(WHITESPACE, " ").trim()
+                when (code) {
+                    400, 413, 415, 422 -> SendResult.Reject("HTTP $code $snippet".trim())
                     // 401/403/404/408/429/5xx etc: likely config/token/server issue that can be fixed — keep retrying.
                     else -> SendResult.Retry("HTTP $code $snippet".trim())
                 }
